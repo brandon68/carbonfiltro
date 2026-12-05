@@ -15,13 +15,30 @@ from telegram.ext import (
 TOKEN = os.getenv("TELEGRAM_TOKEN")
 ADMIN_ID = os.getenv("ADMIN_ID")  # Tu ID numérico de Telegram
 
+
+def _parsear_grupo_id():
+    raw = (os.getenv("GRUPO_ID") or "").strip()
+    if not raw:
+        return None
+    try:
+        gid = int(raw)
+    except ValueError:
+        return None
+    # En la API de Telegram, los supergrupos/canales usan ID negativo con prefijo -100
+    if gid > 0 and str(gid).startswith("100"):
+        gid = int(f"-{gid}")
+    return gid
+
+
+GRUPO_ID = _parsear_grupo_id()
+
 # Ruta persistente en Railway
 DATA_DIR = os.getenv("DATA_DIR", "./data")
 os.makedirs(DATA_DIR, exist_ok=True)
 ARCHIVO_USUARIOS = os.path.join(DATA_DIR, "usuarios.txt")
 
 COSTO_POR_TARJETA = 0.2  # 20 créditos por cada 100 tarjetas
-REGALO_BIENVENIDA = 100.0  # Créditos iniciales para usuarios nuevos
+REGALO_BIENVENIDA = 50.0  # Créditos iniciales para usuarios nuevos
 GRUPO_LINK = "https://t.me/+kIN_CgyaWP5lZDUx"
 ADMIN_VENTAS = "@juanper33z"
 
@@ -40,6 +57,49 @@ PATRON_BLOQUE_SIN_ETIQUETA = re.compile(
 PATRON_HASHTAG = re.compile(
     r'(?<!\d)(\d{15,16})#(0[1-9]|1[0-2])#(20\d{2}|\d{2})#(\d{3,4})(?!\d)'
 )
+
+
+async def usuario_en_grupo(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    if GRUPO_ID is None:
+        return False
+    try:
+        miembro = await context.bot.get_chat_member(chat_id=GRUPO_ID, user_id=user_id)
+        return miembro.status in ("creator", "administrator", "member", "restricted")
+    except Exception as e:
+        print(f"Error verificando membresía en grupo: {e}")
+        return False
+
+
+async def enviar_bloqueo_grupo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    teclado = [
+        [InlineKeyboardButton("📢 UNIRSE AL GRUPO OFICIAL", url=GRUPO_LINK)],
+        [InlineKeyboardButton("✅ YA ME UNÍ, VERIFICAR", callback_data="btn_verificar_grupo")],
+    ]
+    markup = InlineKeyboardMarkup(teclado)
+    texto = (
+        f"⛔ <b>ACCESO RESTRINGIDO</b>\n\n"
+        f"Para reclamar tus <b>{REGALO_BIENVENIDA:g} créditos gratis</b> y usar el bot, "
+        f"debes estar unido a nuestro grupo oficial:\n"
+        f"👉 <a href='{GRUPO_LINK}'>Haz clic aquí para unirte al Grupo</a>\n\n"
+        f"Una vez dentro, presiona <b>«✅ YA ME UNÍ, VERIFICAR»</b>."
+    )
+    if update.callback_query:
+        try:
+            await update.callback_query.edit_message_text(
+                texto, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True
+            )
+        except Exception:
+            await context.bot.send_message(
+                chat_id=update.effective_chat.id,
+                text=texto,
+                parse_mode="HTML",
+                reply_markup=markup,
+                disable_web_page_preview=True,
+            )
+    elif update.message:
+        await update.message.reply_text(
+            texto, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True
+        )
 
 
 def cargar_usuarios():
@@ -76,7 +136,7 @@ def guardar_usuarios(usuarios):
 
 
 def obtener_creditos_usuario(user_id: int, username: str) -> tuple[float, bool]:
-    """Obtiene créditos y retorna (creditos, es_nuevo). Regala 100 créditos en el registro."""
+    """Obtiene créditos y retorna (creditos, es_nuevo). Regala 50 créditos en el registro."""
     usuarios = cargar_usuarios()
     if user_id in usuarios:
         if username and usuarios[user_id]["username"] != username:
@@ -162,6 +222,12 @@ def procesar_texto(texto: str) -> list[str]:
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
+    if not await usuario_en_grupo(user.id, context):
+        if update.callback_query:
+            await update.callback_query.answer()
+        await enviar_bloqueo_grupo(update, context)
+        return
+
     username_str = user.username if user.username else "SinUsername"
     creditos, es_nuevo = obtener_creditos_usuario(user.id, username_str)
 
@@ -233,6 +299,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_creditos(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
+    if not await usuario_en_grupo(user.id, context):
+        await enviar_bloqueo_grupo(update, context)
+        return
+
     username_str = user.username if user.username else "SinUsername"
     creditos, _ = obtener_creditos_usuario(user.id, username_str)
     
@@ -340,6 +410,19 @@ async def cmd_rem(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def manejar_botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    if query.data == "btn_verificar_grupo":
+        if not await usuario_en_grupo(query.from_user.id, context):
+            await query.answer("⚠️ Aún no estás dentro del grupo.", show_alert=True)
+            return
+        await query.answer()
+        await start(update, context)
+        return
+
+    if not await usuario_en_grupo(query.from_user.id, context):
+        await query.answer()
+        await enviar_bloqueo_grupo(update, context)
+        return
+
     await query.answer()
 
     if query.data == "btn_detalles":
@@ -404,6 +487,10 @@ async def manejar_botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def procesar_lista(update: Update, context: ContextTypes.DEFAULT_TYPE, texto_entrada: str, es_documento: bool = False, nombre_archivo: str = "tarjetas"):
     user = update.effective_user
+    if not await usuario_en_grupo(user.id, context):
+        await enviar_bloqueo_grupo(update, context)
+        return
+
     user_id = user.id
     username = user.username or "SinUsername"
 
@@ -486,6 +573,10 @@ async def procesar_lista(update: Update, context: ContextTypes.DEFAULT_TYPE, tex
 
 
 async def procesar_documento(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await usuario_en_grupo(update.effective_user.id, context):
+        await enviar_bloqueo_grupo(update, context)
+        return
+
     documento = update.message.document
 
     if not documento.file_name.endswith(".txt"):
@@ -503,6 +594,10 @@ async def procesar_documento(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def procesar_texto_directo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await usuario_en_grupo(update.effective_user.id, context):
+        await enviar_bloqueo_grupo(update, context)
+        return
+
     texto_entrada = update.message.text
 
     # Ignorar comandos
