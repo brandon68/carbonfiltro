@@ -59,6 +59,11 @@ PATRON_HASHTAG = re.compile(
 )
 
 
+async def _solo_privado(update: Update) -> bool:
+    chat = update.effective_chat
+    return bool(chat and chat.type == "private")
+
+
 async def usuario_en_grupo(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> bool:
     if GRUPO_ID is None:
         return False
@@ -221,6 +226,9 @@ def procesar_texto(texto: str) -> list[str]:
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _solo_privado(update):
+        return
+
     user = update.effective_user
     if not await usuario_en_grupo(user.id, context):
         if update.callback_query:
@@ -251,6 +259,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [
             InlineKeyboardButton("ℹ️ DETALLES", callback_data="btn_detalles"),
             InlineKeyboardButton("🔥 FILTRO CARBÓN", callback_data="btn_filtro"),
+        ],
+        [
+            InlineKeyboardButton("💰 MIS CRÉDITOS", callback_data="btn_mis_creditos")
         ],
         [
             InlineKeyboardButton("📄 DESCARGAR PLANTILLA TXT", callback_data="btn_plantilla")
@@ -298,6 +309,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_creditos(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _solo_privado(update):
+        return
+
     user = update.effective_user
     if not await usuario_en_grupo(user.id, context):
         await enviar_bloqueo_grupo(update, context)
@@ -318,6 +332,9 @@ async def cmd_creditos(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # --- COMANDOS SOLO PARA ADMINISTRADOR ---
 
 async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _solo_privado(update):
+        return
+
     user = update.effective_user
     if not ADMIN_ID or str(user.id) != str(ADMIN_ID):
         return
@@ -364,6 +381,9 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_rem(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _solo_privado(update):
+        return
+
     user = update.effective_user
     if not ADMIN_ID or str(user.id) != str(ADMIN_ID):
         return
@@ -410,6 +430,10 @@ async def cmd_rem(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def manejar_botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    if not await _solo_privado(update):
+        await query.answer()
+        return
+
     if query.data == "btn_verificar_grupo":
         if not await usuario_en_grupo(query.from_user.id, context):
             await query.answer("⚠️ Aún no estás dentro del grupo.", show_alert=True)
@@ -425,7 +449,28 @@ async def manejar_botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await query.answer()
 
-    if query.data == "btn_detalles":
+    if query.data == "btn_mis_creditos":
+        user = query.from_user
+        username_str = user.username if user.username else "SinUsername"
+        creditos, _ = obtener_creditos_usuario(user.id, username_str)
+        texto_creditos = (
+            f"💰 <b>ESTADO DE TU CUENTA</b>\n\n"
+            f"👤 <b>Usuario:</b> @{username_str}\n"
+            f"🆔 <b>ID:</b> <code>{user.id}</code>\n"
+            f"💳 <b>Tus créditos actuales:</b> <code>{creditos:g}</code>\n\n"
+            f"🛒 Si deseas recargar más créditos, contacta a {ADMIN_VENTAS} ⭐"
+        )
+        teclado = [
+            [InlineKeyboardButton("💎 COMPRAR CRÉDITOS", url=f"https://t.me/{ADMIN_VENTAS.replace('@', '')}")],
+            [InlineKeyboardButton("⬅️ Volver", callback_data="btn_volver")],
+        ]
+        await query.edit_message_text(
+            texto_creditos,
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(teclado),
+        )
+
+    elif query.data == "btn_detalles":
         texto_detalles = (
             "<b>📖 CÓMO FUNCIONA EL BOT</b>\n\n"
             "• <b>Función:</b> Filtra y limpia datos de tarjetas desde texto pegado o archivos <code>.txt</code>.\n"
@@ -486,6 +531,9 @@ async def manejar_botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def procesar_lista(update: Update, context: ContextTypes.DEFAULT_TYPE, texto_entrada: str, es_documento: bool = False, nombre_archivo: str = "tarjetas"):
+    if not await _solo_privado(update):
+        return
+
     user = update.effective_user
     if not await usuario_en_grupo(user.id, context):
         await enviar_bloqueo_grupo(update, context)
@@ -573,6 +621,9 @@ async def procesar_lista(update: Update, context: ContextTypes.DEFAULT_TYPE, tex
 
 
 async def procesar_documento(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _solo_privado(update):
+        return
+
     if not await usuario_en_grupo(update.effective_user.id, context):
         await enviar_bloqueo_grupo(update, context)
         return
@@ -594,6 +645,9 @@ async def procesar_documento(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def procesar_texto_directo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _solo_privado(update):
+        return
+
     if not await usuario_en_grupo(update.effective_user.id, context):
         await enviar_bloqueo_grupo(update, context)
         return
@@ -621,8 +675,8 @@ def main():
     app.add_handler(CommandHandler("rem", cmd_rem))
 
     app.add_handler(CallbackQueryHandler(manejar_botones))
-    app.add_handler(MessageHandler(filters.Document.ALL, procesar_documento))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, procesar_texto_directo))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.Document.ALL, procesar_documento))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, procesar_texto_directo))
 
     print("Bot ejecutándose correctamente...")
     app.run_polling()
