@@ -57,6 +57,9 @@ PATRON_BLOQUE_SIN_ETIQUETA = re.compile(
 PATRON_HASHTAG = re.compile(
     r'(?<!\d)(\d{15,16})#(0[1-9]|1[0-2])#(20\d{2}|\d{2})#(\d{3,4})(?!\d)'
 )
+PATRON_TRES_LINEAS = re.compile(
+    r'(?<!\d)(\d{15,16})\s*[\r\n]+\s*(0[1-9]|1[0-2])\s*[|/]\s*(20\d{2}|\d{2})\s*[\r\n]+\s*(\d{3,4})(?!\d)'
+)
 
 
 async def _solo_privado(update: Update) -> bool:
@@ -236,6 +239,15 @@ def procesar_texto(texto: str) -> list[str]:
             tarjeta_formateada = f"{cc}|{mes}|{year}|{cvv}"
             if tarjeta_formateada not in tarjetas_encontradas:
                 tarjetas_encontradas.append(tarjeta_formateada)
+
+    # Segunda revisión: bloques de 3 líneas con separación / o |
+    for coincidencia in PATRON_TRES_LINEAS.finditer(texto):
+        cc, mes, year, cvv = coincidencia.groups()
+        if len(year) == 2:
+            year = f"20{year}"
+        tarjeta_formateada = f"{cc}|{mes}|{year}|{cvv}"
+        if tarjeta_formateada not in tarjetas_encontradas:
+            tarjetas_encontradas.append(tarjeta_formateada)
 
     return tarjetas_encontradas
 
