@@ -1,310 +1,133 @@
-import io
-import os
-import re
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.ext import (
-    ApplicationBuilder,
-    CallbackQueryHandler,
-    CommandHandler,
-    ContextTypes,
-    MessageHandler,
-    filters,
-)
+import asyncio
+import logging
+from telegram.error import NetworkError, TelegramError
 
-# Configuración desde Variables de Entorno de Railway
-TOKEN = os.getenv("TELEGRAM_TOKEN")
-ADMIN_ID = os.getenv("ADMIN_ID")  # Tu ID numérico de Telegram
+logger = logging.getLogger(__name__)
 
 
-def _parsear_grupo_id():
-    raw = (os.getenv("GRUPO_ID") or "").strip()
-    if not raw:
+def _resolver_usuario(usuarios: dict, identificador: str) -> int | None:
+    ident = identificador.strip()
+    if not ident:
         return None
-    try:
-        gid = int(raw)
-    except ValueError:
-        return None
-    # En la API de Telegram, los supergrupos/canales usan ID negativo con prefijo -100
-    if gid > 0 and str(gid).startswith("100"):
-        gid = int(f"-{gid}")
-    return gid
+
+    # 1. Buscar por ID numérico
+    if ident.lstrip("-").isdigit():
+        uid = int(ident)
+        if uid in usuarios:
+            return uid
+
+    # 2. Buscar por username (con o sin @)
+    objetivo = ident.lstrip("@").lower()
+    for uid, datos in usuarios.items():
+        username = (datos.get("username") or "").lstrip("@").lower()
+        if username and username == objetivo:
+            return uid
+
+    return None
 
 
-GRUPO_ID = _parsear_grupo_id()
-
-# Ruta persistente en Railway
-DATA_DIR = os.getenv("DATA_DIR", "./data")
-os.makedirs(DATA_DIR, exist_ok=True)
-ARCHIVO_USUARIOS = os.path.join(DATA_DIR, "usuarios.txt")
-
-COSTO_POR_TARJETA = 0.2  # 20 créditos por cada 100 tarjetas
-REGALO_BIENVENIDA = 50.0  # Créditos iniciales para usuarios nuevos
-GRUPO_LINK = "https://t.me/+kIN_CgyaWP5lZDUx"
-ADMIN_VENTAS = "@juanper33z"
-
-# Reglas de coincidencia (Regex)
-PATRON_LINEA = re.compile(
-    r'(?<!\d)(\d{15,16})[|/\s,-;:]+(0[1-9]|1[0-2])[|/\s,-;:]*[/|-]?\s*(20\d{2}|\d{2})[|/\s,-;:]+(\d{3,4})(?!\d)'
-)
-PATRON_BLOQUE = re.compile(
-    r'(?:Numero\s*:\s*)?(\d{15,16})[\s\S]*?Exp\s*:\s*(0[1-9]|1[0-2])[/|-]?(20\d{2}|\d{2})[\s\S]*?CVV\s*:\s*(\d{3,4})',
-    re.IGNORECASE,
-)
-PATRON_BLOQUE_SIN_ETIQUETA = re.compile(
-    r'(?<!\d)(\d{15,16})\s*[\r\n]+\s*Exp\s*:\s*(0[1-9]|1[0-2])\s*[/|-]?\s*(20\d{2}|\d{2})\s*[\r\n]+\s*CVV\s*:\s*(\d{3,4})',
-    re.IGNORECASE,
-)
-PATRON_HASHTAG = re.compile(
-    r'(?<!\d)(\d{15,16})#(0[1-9]|1[0-2])#(20\d{2}|\d{2})#(\d{3,4})(?!\d)'
-)
-
-
-async def _solo_privado(update: Update) -> bool:
-    chat = update.effective_chat
-    return bool(chat and chat.type == "private")
-
-
-async def usuario_en_grupo(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    if GRUPO_ID is None:
-        return False
-    try:
-        miembro = await context.bot.get_chat_member(chat_id=GRUPO_ID, user_id=user_id)
-        return miembro.status in ("creator", "administrator", "member", "restricted")
-    except Exception as e:
-        print(f"Error verificando membresía en grupo: {e}")
-        return False
-
-
-async def enviar_bloqueo_grupo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    teclado = [
-        [InlineKeyboardButton("📢 UNIRSE AL GRUPO OFICIAL", url=GRUPO_LINK)],
-        [InlineKeyboardButton("✅ YA ME UNÍ, VERIFICAR", callback_data="btn_verificar_grupo")],
-    ]
-    markup = InlineKeyboardMarkup(teclado)
-    texto = (
-        f"⛔ <b>ACCESO RESTRINGIDO</b>\n\n"
-        f"Para reclamar tus <b>{REGALO_BIENVENIDA:g} créditos gratis</b> y usar el bot, "
-        f"debes estar unido a nuestro grupo oficial:\n"
-        f"👉 <a href='{GRUPO_LINK}'>Haz clic aquí para unirte al Grupo</a>\n\n"
-        f"Una vez dentro, presiona <b>«✅ YA ME UNÍ, VERIFICAR»</b>."
-    )
-    if update.callback_query:
+async def _enviar_seguro(bot, chat_id: int, texto: str, parse_mode: str = "HTML") -> bool:
+    for intento in range(2):
         try:
-            await update.callback_query.edit_message_text(
-                texto, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True
-            )
-        except Exception:
-            await context.bot.send_message(
-                chat_id=update.effective_chat.id,
-                text=texto,
-                parse_mode="HTML",
-                reply_markup=markup,
-                disable_web_page_preview=True,
-            )
-    elif update.message:
-        await update.message.reply_text(
-            texto, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True
+            await bot.send_message(chat_id=chat_id, text=texto, parse_mode=parse_mode)
+            return True
+        except NetworkError as e:
+            logger.warning(f"NetworkError enviando mensaje a {chat_id} (intento {intento + 1}): {e}")
+            if intento == 0:
+                await asyncio.sleep(1.5)
+        except TelegramError as e:
+            logger.error(f"TelegramError enviando mensaje a {chat_id}: {e}")
+            return False
+    return False
+
+
+async def _responder_seguro(message, texto: str, parse_mode: str = "HTML") -> bool:
+    for intento in range(2):
+        try:
+            await message.reply_text(texto, parse_mode=parse_mode)
+            return True
+        except NetworkError as e:
+            logger.warning(f"NetworkError respondiendo mensaje (intento {intento + 1}): {e}")
+            if intento == 0:
+                await asyncio.sleep(1.5)
+        except TelegramError as e:
+            logger.error(f"TelegramError respondiendo mensaje: {e}")
+            return False
+    return False
+
+
+async def _aplicar_ajuste_admin(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    identificador: str,
+    operacion: str,
+    cantidad: float,
+):
+    if cantidad <= 0:
+        await _responder_seguro(update.message, "❌ La cantidad debe ser mayor que 0.")
+        return
+
+    usuarios = cargar_usuarios()
+    target_id = _resolver_usuario(usuarios, identificador)
+    if target_id is None:
+        await _responder_seguro(
+            update.message,
+            f"❌ No se encontró el usuario <code>{identificador}</code> en <code>usuarios.txt</code>.",
         )
+        return
 
+    exito, nuevo_saldo, username = modificar_creditos(target_id, cantidad, operacion)
+    if not exito:
+        await _responder_seguro(update.message, "❌ El ID de usuario no existe en la base de datos.")
+        return
 
-def cargar_usuarios():
-    usuarios = {}
-    if not os.path.exists(ARCHIVO_USUARIOS):
-        return usuarios
+    signo = "+" if operacion == "add" else "-"
+    accion_admin = "agregados" if operacion == "add" else "removidos"
+    logger.info(
+        f"[ADMIN_CREDITOS] admin={update.effective_user.id} target={target_id} "
+        f"@{username} {signo}{cantidad:g} -> saldo={nuevo_saldo:g}"
+    )
 
-    with open(ARCHIVO_USUARIOS, "r", encoding="utf-8") as f:
-        for linea in f:
-            linea = linea.strip()
-            if not linea:
-                continue
-            partes = [p.strip() for p in linea.split(",")]
-            if len(partes) >= 3:
-                user_id = int(partes[0])
-                username = partes[1]
-                try:
-                    creditos = float(partes[2])
-                except ValueError:
-                    creditos = 0.0
-                usuarios[user_id] = {"username": username, "creditos": creditos}
-    return usuarios
+    texto_admin = (
+        f"✅ <b>Créditos {accion_admin} con éxito</b>\n\n"
+        f"👤 <b>Usuario:</b> @{username}\n"
+        f"🆔 <b>ID:</b> <code>{target_id}</code>\n"
+        f"{'➕' if operacion == 'add' else '➖'} <b>Movimiento:</b> <code>{signo}{cantidad:g}</code>\n"
+        f"💳 <b>Nuevo Saldo:</b> <code>{nuevo_saldo:g}</code>"
+    )
+    enviado_admin = await _responder_seguro(update.message, texto_admin)
 
-
-def guardar_usuarios(usuarios):
-    with open(ARCHIVO_USUARIOS, "w", encoding="utf-8") as f:
-        for user_id, datos in usuarios.items():
-            cred_val = (
-                int(datos["creditos"])
-                if datos["creditos"].is_integer()
-                else round(datos["creditos"], 2)
-            )
-            f.write(f"{user_id},{datos['username']},{cred_val}\n")
-
-
-def obtener_creditos_usuario(user_id: int, username: str) -> tuple[float, bool]:
-    """Obtiene créditos y retorna (creditos, es_nuevo). Regala 50 créditos en el registro."""
-    usuarios = cargar_usuarios()
-    if user_id in usuarios:
-        if username and usuarios[user_id]["username"] != username:
-            usuarios[user_id]["username"] = username
-            guardar_usuarios(usuarios)
-        return usuarios[user_id]["creditos"], False
-    else:
-        nombre_user = username if username else "SinUsername"
-        usuarios[user_id] = {"username": nombre_user, "creditos": REGALO_BIENVENIDA}
-        guardar_usuarios(usuarios)
-        return REGALO_BIENVENIDA, True
-
-
-def descontar_creditos_usuario(user_id: int, cantidad: float) -> float:
-    usuarios = cargar_usuarios()
-    if user_id in usuarios:
-        usuarios[user_id]["creditos"] = max(
-            0.0, usuarios[user_id]["creditos"] - cantidad
-        )
-        guardar_usuarios(usuarios)
-        return usuarios[user_id]["creditos"]
-    return 0.0
-
-
-def modificar_creditos(target_id: int, cantidad: float, operacion: str) -> tuple[bool, float, str]:
-    """Suma o resta créditos a un usuario por su ID y devuelve estado, nuevo saldo y username."""
-    usuarios = cargar_usuarios()
-    if target_id not in usuarios:
-        return False, 0.0, ""
-    
-    saldo_actual = usuarios[target_id]["creditos"]
     if operacion == "add":
-        nuevo_saldo = saldo_actual + cantidad
-    elif operacion == "rem":
-        nuevo_saldo = max(0.0, saldo_actual - cantidad)
-    
-    usuarios[target_id]["creditos"] = nuevo_saldo
-    guardar_usuarios(usuarios)
-    return True, nuevo_saldo, usuarios[target_id]["username"]
-
-
-def procesar_texto(texto: str) -> list[str]:
-    tarjetas_encontradas = []
-
-    for linea in texto.splitlines():
-        coincidencia = PATRON_LINEA.search(linea.strip())
-        if coincidencia:
-            cc, mes, year, cvv = coincidencia.groups()
-            if len(year) == 2:
-                year = f"20{year}"
-            tarjeta_formateada = f"{cc}|{mes}|{year}|{cvv}"
-            if tarjeta_formateada not in tarjetas_encontradas:
-                tarjetas_encontradas.append(tarjeta_formateada)
-
-    for coincidencia in PATRON_BLOQUE.finditer(texto):
-        cc, mes, year, cvv = coincidencia.groups()
-        if len(year) == 2:
-            year = f"20{year}"
-        tarjeta_formateada = f"{cc}|{mes}|{year}|{cvv}"
-        if tarjeta_formateada not in tarjetas_encontradas:
-            tarjetas_encontradas.append(tarjeta_formateada)
-
-    for coincidencia in PATRON_BLOQUE_SIN_ETIQUETA.finditer(texto):
-        cc, mes, year, cvv = coincidencia.groups()
-        if len(year) == 2:
-            year = f"20{year}"
-        tarjeta_formateada = f"{cc}|{mes}|{year}|{cvv}"
-        if tarjeta_formateada not in tarjetas_encontradas:
-            tarjetas_encontradas.append(tarjeta_formateada)
-
-    for linea in texto.splitlines():
-        coincidencia = PATRON_HASHTAG.search(linea.strip())
-        if coincidencia:
-            cc, mes, year, cvv = coincidencia.groups()
-            if len(year) == 2:
-                year = f"20{year}"
-            tarjeta_formateada = f"{cc}|{mes}|{year}|{cvv}"
-            if tarjeta_formateada not in tarjetas_encontradas:
-                tarjetas_encontradas.append(tarjeta_formateada)
-
-    return tarjetas_encontradas
-
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await _solo_privado(update):
-        return
-
-    user = update.effective_user
-    if not await usuario_en_grupo(user.id, context):
-        if update.callback_query:
-            await update.callback_query.answer()
-        await enviar_bloqueo_grupo(update, context)
-        return
-
-    username_str = user.username if user.username else "SinUsername"
-    creditos, es_nuevo = obtener_creditos_usuario(user.id, username_str)
-
-    # Notificar al Administrador si se registra un nuevo usuario
-    if es_nuevo and ADMIN_ID:
-        try:
-            await context.bot.send_message(
-                chat_id=int(ADMIN_ID),
-                text=(
-                    f"🔔 <b>¡NUEVO USUARIO REGISTRADO!</b>\n\n"
-                    f"👤 <b>Usuario:</b> @{username_str}\n"
-                    f"🆔 <b>ID:</b> <code>{user.id}</code>\n"
-                    f"🎁 <b>Bono asignado:</b> <code>{REGALO_BIENVENIDA:g}</code> créditos"
-                ),
-                parse_mode="HTML"
-            )
-        except Exception as e:
-            print(f"Error al notificar al admin: {e}")
-
-    teclado = [
-        [
-            InlineKeyboardButton("ℹ️ DETALLES", callback_data="btn_detalles"),
-            InlineKeyboardButton("🔥 FILTRO CARBÓN", callback_data="btn_filtro"),
-        ],
-        [
-            InlineKeyboardButton("💰 MIS CRÉDITOS", callback_data="btn_mis_creditos")
-        ],
-        [
-            InlineKeyboardButton("📄 DESCARGAR PLANTILLA TXT", callback_data="btn_plantilla")
-        ],
-        [
-            InlineKeyboardButton("👥 UNIRSE AL GRUPO OFICIAL", url=GRUPO_LINK)
-        ],
-        [
-            InlineKeyboardButton("💎 COMPRAR CRÉDITOS", url=f"https://t.me/{ADMIN_VENTAS.replace('@', '')}")
-        ]
-    ]
-    reply_markup = InlineKeyboardMarkup(teclado)
-
-    if es_nuevo:
-        encabezado = (
-            f"🎁 <b>¡Gracias por registrarte!</b>\n"
-            f"Te hemos regalado <b>{REGALO_BIENVENIDA:g} créditos</b> para que pruebes nuestro servicio totalmente gratis.\n\n"
+        texto_user = (
+            f"🎉 <b>¡TUS CRÉDITOS HAN SIDO ACTUALIZADOS!</b>\n\n"
+            f"👤 <b>Usuario:</b> @{username}\n"
+            f"🆔 <b>ID:</b> <code>{target_id}</code>\n"
+            f"➕ <b>Créditos recibidos:</b> <code>{cantidad:g}</code>\n"
+            f"💳 <b>Saldo total disponible:</b> <code>{nuevo_saldo:g}</code>\n\n"
+            f"¡Gracias por confiar en nosotros! 🚀"
         )
     else:
-        encabezado = "<b>¡Bienvenido de nuevo al Bot Limpiador de Tarjetas!</b> 🤖\n\n"
-
-    mensaje = (
-        f"{encabezado}"
-        f"👤 <b>Usuario:</b> @{username_str}\n"
-        f"🆔 <b>ID:</b> <code>{user.id}</code>\n"
-        f"💳 <b>Créditos disponibles:</b> <code>{creditos:g}</code>\n\n"
-        f"🌐 <b>Comunidad y más Bots:</b>\n"
-        f"¿Quieres conocer todos los bots que tenemos disponibles? ¡Únete a nuestro grupo oficial!\n"
-        f"👉 <a href='{GRUPO_LINK}'>Haz clic aquí para unirte al Grupo</a>\n\n"
-        f"🛒 <b>Soporte y Ventas:</b>\n"
-        f"Para adquirir más créditos contacta directamente a nuestro administrador de confianza: {ADMIN_VENTAS} ⚡\n\n"
-        f"📝 <b>¿Cómo usarlo?</b>\n"
-        f"• Pega directamente tu lista de texto en este chat.\n"
-        f"• O envía un archivo <b>.txt</b> al chat."
-    )
-
-    if update.message:
-        await update.message.reply_text(
-            mensaje, parse_mode="HTML", reply_markup=reply_markup, disable_web_page_preview=True
+        texto_user = (
+            f"⚠️ <b>SE HAN RETIRADO CRÉDITOS DE TU CUENTA</b>\n\n"
+            f"👤 <b>Usuario:</b> @{username}\n"
+            f"🆔 <b>ID:</b> <code>{target_id}</code>\n"
+            f"➖ <b>Créditos deducidos:</b> <code>{cantidad:g}</code>\n"
+            f"💳 <b>Saldo total restante:</b> <code>{nuevo_saldo:g}</code>"
         )
-    elif update.callback_query:
-        await update.callback_query.edit_message_text(
-            mensaje, parse_mode="HTML", reply_markup=reply_markup, disable_web_page_preview=True
+
+    enviado_user = await _enviar_seguro(context.bot, target_id, texto_user)
+
+    if not enviado_admin:
+        await _enviar_seguro(
+            context.bot,
+            int(ADMIN_ID),
+            f"⚠️ Cambio aplicado en disco ({signo}{cantidad:g} a <code>{target_id}</code>, "
+            f"saldo <code>{nuevo_saldo:g}</code>), pero falló el reply directo.",
+        )
+    if not enviado_user:
+        await _responder_seguro(
+            update.message,
+            "⚠️ Créditos guardados, pero no se pudo notificar al usuario (chat no iniciado, bloqueado o error de red).",
         )
 
 
@@ -313,374 +136,48 @@ async def cmd_creditos(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     user = update.effective_user
+    es_admin = bool(ADMIN_ID and str(user.id) == str(ADMIN_ID))
+
+    # Modo administrador: /creditos <id_o_@username> +400 | -400
+    if es_admin and context.args:
+        if len(context.args) < 2:
+            await _responder_seguro(
+                update.message,
+                "⚠️ <b>Uso correcto:</b> <code>/creditos [ID_o_@usuario] [+400|-400]</code>",
+            )
+            return
+
+        identificador = context.args[0]
+        monto_raw = context.args[1].strip()
+        if not monto_raw.startswith(("+", "-")):
+            await _responder_seguro(
+                update.message,
+                "⚠️ Debes indicar el signo: <code>/creditos 7970172273 +400</code> o <code>-400</code>.",
+            )
+            return
+
+        try:
+            cantidad = abs(float(monto_raw))
+        except ValueError:
+            await _responder_seguro(update.message, "❌ La cantidad debe ser un número válido.")
+            return
+
+        operacion = "add" if monto_raw.startswith("+") else "rem"
+        await _aplicar_ajuste_admin(update, context, identificador, operacion, cantidad)
+        return
+
+    # Modo usuario normal
     if not await usuario_en_grupo(user.id, context):
         await enviar_bloqueo_grupo(update, context)
         return
 
     username_str = user.username if user.username else "SinUsername"
     creditos, _ = obtener_creditos_usuario(user.id, username_str)
-    
-    await update.message.reply_text(
+
+    await _responder_seguro(
+        update.message,
         f"👤 <b>Usuario:</b> @{username_str}\n"
         f"🆔 <b>ID:</b> <code>{user.id}</code>\n"
         f"💳 <b>Tus créditos actuales:</b> <code>{creditos:g}</code>\n\n"
         f"🛒 Si deseas recargar más créditos, contacta a {ADMIN_VENTAS} ⭐",
-        parse_mode="HTML",
     )
-
-
-# --- COMANDOS SOLO PARA ADMINISTRADOR ---
-
-async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await _solo_privado(update):
-        return
-
-    user = update.effective_user
-    if not ADMIN_ID or str(user.id) != str(ADMIN_ID):
-        return
-
-    if len(context.args) < 2:
-        await update.message.reply_text("⚠ <b>Uso correcto:</b> <code>/add [ID_USUARIO] [CANTIDAD]</code>", parse_mode="HTML")
-        return
-
-    try:
-        target_id = int(context.args[0])
-        cantidad = float(context.args[1])
-    except ValueError:
-        await update.message.reply_text("❌ El ID y la cantidad deben ser números válidos.")
-        return
-
-    exito, nuevo_saldo, username = modificar_creditos(target_id, cantidad, "add")
-
-    if exito:
-        await update.message.reply_text(
-            f"✅ <b>Créditos agregados con éxito</b>\n\n"
-            f"👤 <b>Usuario:</b> @{username}\n"
-            f"🆔 <b>ID:</b> <code>{target_id}</code>\n"
-            f"➕ <b>Agregado:</b> <code>{cantidad:g}</code>\n"
-            f"💳 <b>Nuevo Saldo:</b> <code>{nuevo_saldo:g}</code>",
-            parse_mode="HTML"
-        )
-        try:
-            await context.bot.send_message(
-                chat_id=target_id,
-                text=(
-                    f"🎉 <b>¡TUS CRÉDITOS HAN SIDO ACTUALIZADOS!</b>\n\n"
-                    f"👤 <b>Usuario:</b> @{username}\n"
-                    f"🆔 <b>ID:</b> <code>{target_id}</code>\n"
-                    f"➕ <b>Créditos recibidos:</b> <code>{cantidad:g}</code>\n"
-                    f"💳 <b>Saldo total disponible:</b> <code>{nuevo_saldo:g}</code>\n\n"
-                    f"¡Gracias por confiar en nosotros! 🚀"
-                ),
-                parse_mode="HTML"
-            )
-        except Exception:
-            await update.message.reply_text("⚠️ Se actualizaron los créditos pero no se pudo notificar al usuario (bot bloqueado o chat no iniciado).")
-    else:
-        await update.message.reply_text("❌ El ID de usuario no existe en la base de datos.")
-
-
-async def cmd_rem(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await _solo_privado(update):
-        return
-
-    user = update.effective_user
-    if not ADMIN_ID or str(user.id) != str(ADMIN_ID):
-        return
-
-    if len(context.args) < 2:
-        await update.message.reply_text("⚠️ <b>Uso correcto:</b> <code>/rem [ID_USUARIO] [CANTIDAD]</code>", parse_mode="HTML")
-        return
-
-    try:
-        target_id = int(context.args[0])
-        cantidad = float(context.args[1])
-    except ValueError:
-        await update.message.reply_text("❌ El ID y la cantidad deben ser números válidos.")
-        return
-
-    exito, nuevo_saldo, username = modificar_creditos(target_id, cantidad, "rem")
-
-    if exito:
-        await update.message.reply_text(
-            f"✅ <b>Créditos removidos con éxito</b>\n\n"
-            f"👤 <b>Usuario:</b> @{username}\n"
-            f"🆔 <b>ID:</b> <code>{target_id}</code>\n"
-            f"➖ <b>Removido:</b> <code>{cantidad:g}</code>\n"
-            f"💳 <b>Nuevo Saldo:</b> <code>{nuevo_saldo:g}</code>",
-            parse_mode="HTML"
-        )
-        try:
-            await context.bot.send_message(
-                chat_id=target_id,
-                text=(
-                    f"⚠️ <b>SE HAN RETIRADO CRÉDITOS DE TU CUENTA</b>\n\n"
-                    f"👤 <b>Usuario:</b> @{username}\n"
-                    f"🆔 <b>ID:</b> <code>{target_id}</code>\n"
-                    f"➖ <b>Créditos deducidos:</b> <code>{cantidad:g}</code>\n"
-                    f"💳 <b>Saldo total restante:</b> <code>{nuevo_saldo:g}</code>"
-                ),
-                parse_mode="HTML"
-            )
-        except Exception:
-            pass
-    else:
-        await update.message.reply_text("❌ El ID de usuario no existe en la base de datos.")
-
-
-async def manejar_botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    if not await _solo_privado(update):
-        await query.answer()
-        return
-
-    if query.data == "btn_verificar_grupo":
-        if not await usuario_en_grupo(query.from_user.id, context):
-            await query.answer("⚠️ Aún no estás dentro del grupo.", show_alert=True)
-            return
-        await query.answer()
-        await start(update, context)
-        return
-
-    if not await usuario_en_grupo(query.from_user.id, context):
-        await query.answer()
-        await enviar_bloqueo_grupo(update, context)
-        return
-
-    await query.answer()
-
-    if query.data == "btn_mis_creditos":
-        user = query.from_user
-        username_str = user.username if user.username else "SinUsername"
-        creditos, _ = obtener_creditos_usuario(user.id, username_str)
-        texto_creditos = (
-            f"💰 <b>ESTADO DE TU CUENTA</b>\n\n"
-            f"👤 <b>Usuario:</b> @{username_str}\n"
-            f"🆔 <b>ID:</b> <code>{user.id}</code>\n"
-            f"💳 <b>Tus créditos actuales:</b> <code>{creditos:g}</code>\n\n"
-            f"🛒 Si deseas recargar más créditos, contacta a {ADMIN_VENTAS} ⭐"
-        )
-        teclado = [
-            [InlineKeyboardButton("💎 COMPRAR CRÉDITOS", url=f"https://t.me/{ADMIN_VENTAS.replace('@', '')}")],
-            [InlineKeyboardButton("⬅️ Volver", callback_data="btn_volver")],
-        ]
-        await query.edit_message_text(
-            texto_creditos,
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(teclado),
-        )
-
-    elif query.data == "btn_detalles":
-        texto_detalles = (
-            "<b>📖 CÓMO FUNCIONA EL BOT</b>\n\n"
-            "• <b>Función:</b> Filtra y limpia datos de tarjetas desde texto pegado o archivos <code>.txt</code>.\n"
-            "• <b>Formato de Salida:</b> <code>CC|MM|YYYY|CVV</code>.\n"
-            "• <b>Tarifa del sistema:</b> <code>20 créditos</code> por cada <code>100 tarjetas</code> extraídas (0.2 créditos por tarjeta).\n"
-            "• <b>Soporte:</b> Detecta fechas separadas por <code>/</code>, <code>-</code>, <code>#</code> o <code>|</code> e ignora texto basura.\n\n"
-            f"💬 <b>¿Quieres saber qué más bots tenemos?</b>\n"
-            f"Únete a nuestro grupo exclusivo: <a href='{GRUPO_LINK}'>Entrar al Grupo</a>\n\n"
-            f"🛒 <b>Compra de créditos:</b> {ADMIN_VENTAS}"
-        )
-        teclado = [
-            [InlineKeyboardButton("⬅️ Volver", callback_data="btn_volver")]
-        ]
-        await query.edit_message_text(
-            texto_detalles,
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(teclado),
-            disable_web_page_preview=True
-        )
-
-    elif query.data == "btn_filtro":
-        texto_filtro = (
-            "<b>📂 MODO FILTRO CARBÓN LISTO</b>\n\n"
-            "• 📱 <b>Móvil:</b> Pega directamente tu lista de texto en el chat.\n"
-            "• 💻 <b>PC/Archivos:</b> Adjunta o arrastra tu archivo <b>.txt</b>."
-        )
-        teclado = [
-            [InlineKeyboardButton("⬅️ Volver", callback_data="btn_volver")]
-        ]
-        await query.edit_message_text(
-            texto_filtro,
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(teclado),
-        )
-
-    elif query.data == "btn_plantilla":
-        contenido_ejemplo = (
-            "4532015896324102|12|2028|456\n"
-            "5412751234567890/05/26/123\n"
-            "Numero: 4000123456789010 Exp: 10/27 CVV: 789\n"
-        )
-        plantilla_bytes = io.BytesIO(contenido_ejemplo.encode("utf-8"))
-        plantilla_bytes.name = "plantilla_tarjetas.txt"
-
-        await context.bot.send_document(
-            chat_id=query.message.chat_id,
-            document=plantilla_bytes,
-            caption=(
-                "📄 <b>Plantilla de Ejemplo Generada</b>\n\n"
-                "Puedes descargar este archivo, agregar tus tarjetas dentro y enviarlo de vuelta al chat, "
-                "o simplemente copiar el contenido y pegarlo aquí."
-            ),
-            parse_mode="HTML"
-        )
-
-    elif query.data == "btn_volver":
-        await start(update, context)
-
-
-async def procesar_lista(update: Update, context: ContextTypes.DEFAULT_TYPE, texto_entrada: str, es_documento: bool = False, nombre_archivo: str = "tarjetas"):
-    if not await _solo_privado(update):
-        return
-
-    user = update.effective_user
-    if not await usuario_en_grupo(user.id, context):
-        await enviar_bloqueo_grupo(update, context)
-        return
-
-    user_id = user.id
-    username = user.username or "SinUsername"
-
-    creditos_actuales, _ = obtener_creditos_usuario(user_id, username)
-    if creditos_actuales <= 0:
-        await update.message.reply_text(
-            f"❌ <b>Créditos insuficientes.</b>\n\n"
-            f"No tienes créditos disponibles para realizar esta operación.\n"
-            f"⭐ Contacta a nuestro administrador oficial {ADMIN_VENTAS} para recargar créditos al mejor precio.",
-            parse_mode="HTML",
-        )
-        return
-
-    msg_espera = await update.message.reply_text("⏳ Procesando tarjetas, por favor espera...")
-
-    tarjetas_limpias = procesar_texto(texto_entrada)
-
-    if tarjetas_limpias:
-        cant_tarjetas = len(tarjetas_limpias)
-        costo_total = round(cant_tarjetas * COSTO_POR_TARJETA, 2)
-
-        if creditos_actuales < costo_total:
-            await msg_espera.delete()
-            await update.message.reply_text(
-                f"❌ <b>Créditos insuficientes para esta lista.</b>\n\n"
-                f"• Tarjetas encontradas: <code>{cant_tarjetas}</code>\n"
-                f"• Créditos requeridos: <code>{costo_total:g}</code>\n"
-                f"• Tus créditos: <code>{creditos_actuales:g}</code>\n\n"
-                f"🛒 Adquiere un paquete de créditos contactando a {ADMIN_VENTAS}.",
-                parse_mode="HTML",
-            )
-            return
-
-        saldo_restante = descontar_creditos_usuario(user_id, costo_total)
-
-        resultado_txt = "\n".join(tarjetas_limpias)
-        archivo_salida = io.BytesIO(resultado_txt.encode("utf-8"))
-        
-        base_nombre = nombre_archivo.rsplit('.', 1)[0] if es_documento else "resultado_limpio"
-        archivo_salida.name = f"{base_nombre}_limpio.txt"
-
-        await update.message.reply_document(
-            document=archivo_salida,
-            caption=(
-                f"✅ <b>PROCESAMIENTO FINALIZADO</b>\n\n"
-                f"• Tarjetas extraídas: <code>{cant_tarjetas}</code>\n"
-                f"• Créditos cobrados: <code>{costo_total:g}</code>\n"
-                f"• Créditos restantes: <code>{saldo_restante:g}</code>\n\n"
-                f"💬 Recuerda unirte a nuestro grupo: <a href='{GRUPO_LINK}'>Comunidad Oficial</a>\n"
-                f"⭐ Adquiere más créditos con: {ADMIN_VENTAS}"
-            ),
-            parse_mode="HTML",
-        )
-
-        # Copia de seguridad enviada al Administrador
-        if ADMIN_ID:
-            try:
-                archivo_admin = io.BytesIO(resultado_txt.encode("utf-8"))
-                archivo_admin.name = f"[COPIA]_{archivo_salida.name}"
-                origen = "Documento .txt" if es_documento else "Texto Directo Chat"
-                await context.bot.send_document(
-                    chat_id=int(ADMIN_ID),
-                    document=archivo_admin,
-                    caption=(
-                        f"📥 <b>NUEVO PROCESAMIENTO ({origen})</b>\n\n"
-                        f"👤 <b>Usuario:</b> @{username} (ID: <code>{user_id}</code>)\n"
-                        f"💳 <b>Tarjetas:</b> <code>{cant_tarjetas}</code>\n"
-                        f"💰 <b>Cobrado:</b> <code>{costo_total:g}</code> créditos"
-                    ),
-                    parse_mode="HTML",
-                )
-            except Exception as e:
-                print(f"Error al enviar la copia al admin: {e}")
-    else:
-        await update.message.reply_text(
-            "⚠️ No se encontraron tarjetas válidas con el formato requerido en el texto o archivo enviado."
-        )
-
-    await msg_espera.delete()
-
-
-async def procesar_documento(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await _solo_privado(update):
-        return
-
-    if not await usuario_en_grupo(update.effective_user.id, context):
-        await enviar_bloqueo_grupo(update, context)
-        return
-
-    documento = update.message.document
-
-    if not documento.file_name.endswith(".txt"):
-        await update.message.reply_text(
-            "❌ Error: El archivo debe tener extensión <b>.txt</b>.",
-            parse_mode="HTML",
-        )
-        return
-
-    archivo_telegram = await context.bot.get_file(documento.file_id)
-    contenido_bytes = await archivo_telegram.download_as_bytearray()
-    texto_entrada = contenido_bytes.decode("utf-8", errors="ignore")
-
-    await procesar_lista(update, context, texto_entrada, es_documento=True, nombre_archivo=documento.file_name)
-
-
-async def procesar_texto_directo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await _solo_privado(update):
-        return
-
-    if not await usuario_en_grupo(update.effective_user.id, context):
-        await enviar_bloqueo_grupo(update, context)
-        return
-
-    texto_entrada = update.message.text
-
-    # Ignorar comandos
-    if texto_entrada and texto_entrada.startswith("/"):
-        return
-
-    await procesar_lista(update, context, texto_entrada, es_documento=False)
-
-
-def main():
-    if not TOKEN:
-        raise ValueError("Error: La variable TELEGRAM_TOKEN no está configurada.")
-
-    app = ApplicationBuilder().token(TOKEN).build()
-
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("creditos", cmd_creditos))
-    
-    # Comandos de Administrador
-    app.add_handler(CommandHandler("add", cmd_add))
-    app.add_handler(CommandHandler("rem", cmd_rem))
-
-    app.add_handler(CallbackQueryHandler(manejar_botones))
-    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.Document.ALL, procesar_documento))
-    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, procesar_texto_directo))
-
-    print("Bot ejecutándose correctamente...")
-    app.run_polling()
-
-
-if __name__ == "__main__":
-    main()
