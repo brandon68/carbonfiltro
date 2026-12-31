@@ -183,6 +183,21 @@ def modificar_creditos(target_id: int, cantidad: float, operacion: str) -> tuple
     return True, nuevo_saldo, usuarios[target_id]["username"]
 
 
+def _resolver_usuario_por_id_o_username(identificador: str, usuarios: dict) -> tuple[int | None, dict | None]:
+    ident = identificador.strip()
+    if ident.isdigit():
+        uid = int(ident)
+        if uid in usuarios:
+            return uid, usuarios[uid]
+        return None, None
+    objetivo = ident.lstrip("@").lower()
+    for uid, datos in usuarios.items():
+        uname = (datos.get("username") or "").lstrip("@").lower()
+        if uname and uname == objetivo:
+            return uid, datos
+    return None, None
+
+
 def procesar_texto(texto: str) -> list[str]:
     tarjetas_encontradas = []
 
@@ -313,6 +328,87 @@ async def cmd_creditos(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     user = update.effective_user
+
+    # Ajuste rápido de créditos por Admin: /creditos <ID|@username> <+CANTIDAD|-CANTIDAD>
+    if context.args and ADMIN_ID and str(user.id) == str(ADMIN_ID):
+        if len(context.args) < 2:
+            await update.message.reply_text(
+                "⚠️ <b>Uso correcto:</b> <code>/creditos [ID_O_USERNAME] [+CANTIDAD|-CANTIDAD]</code>",
+                parse_mode="HTML",
+            )
+            return
+
+        identificador = context.args[0]
+        delta_raw = context.args[1].strip()
+        if not (delta_raw.startswith("+") or delta_raw.startswith("-")):
+            await update.message.reply_text(
+                "❌ Indica el signo <code>+</code> o <code>-</code> en la cantidad (ej. <code>+400</code> o <code>-400</code>).",
+                parse_mode="HTML",
+            )
+            return
+
+        try:
+            delta = float(delta_raw)
+        except ValueError:
+            await update.message.reply_text("❌ La cantidad debe ser un número válido.")
+            return
+
+        if delta == 0:
+            await update.message.reply_text("⚠️ La cantidad no puede ser 0.")
+            return
+
+        usuarios = cargar_usuarios()
+        target_id, datos = _resolver_usuario_por_id_o_username(identificador, usuarios)
+        if target_id is None or datos is None:
+            await update.message.reply_text("❌ Usuario no encontrado en la base de datos (por ID o username).")
+            return
+
+        operacion = "add" if delta > 0 else "rem"
+        cantidad = abs(delta)
+        exito, nuevo_saldo, username_obj = modificar_creditos(target_id, cantidad, operacion)
+
+        if exito:
+            signo = "+" if operacion == "add" else "-"
+            accion_txt = "agregados" if operacion == "add" else "removidos"
+            await update.message.reply_text(
+                f"✅ <b>Créditos {accion_txt} con éxito</b>\n\n"
+                f"👤 <b>Usuario:</b> @{username_obj}\n"
+                f"🆔 <b>ID:</b> <code>{target_id}</code>\n"
+                f"💱 <b>Movimiento:</b> <code>{signo}{cantidad:g}</code>\n"
+                f"💳 <b>Nuevo Saldo:</b> <code>{nuevo_saldo:g}</code>",
+                parse_mode="HTML",
+            )
+            try:
+                if operacion == "add":
+                    texto_user = (
+                        f"🎉 <b>¡TUS CRÉDITOS HAN SIDO ACTUALIZADOS!</b>\n\n"
+                        f"👤 <b>Usuario:</b> @{username_obj}\n"
+                        f"🆔 <b>ID:</b> <code>{target_id}</code>\n"
+                        f"➕ <b>Créditos recibidos:</b> <code>{cantidad:g}</code>\n"
+                        f"💳 <b>Saldo total disponible:</b> <code>{nuevo_saldo:g}</code>\n\n"
+                        f"¡Gracias por confiar en nosotros! 🚀"
+                    )
+                else:
+                    texto_user = (
+                        f"⚠️ <b>SE HAN RETIRADO CRÉDITOS DE TU CUENTA</b>\n\n"
+                        f"👤 <b>Usuario:</b> @{username_obj}\n"
+                        f"🆔 <b>ID:</b> <code>{target_id}</code>\n"
+                        f"➖ <b>Créditos deducidos:</b> <code>{cantidad:g}</code>\n"
+                        f"💳 <b>Saldo total restante:</b> <code>{nuevo_saldo:g}</code>"
+                    )
+                await context.bot.send_message(
+                    chat_id=target_id,
+                    text=texto_user,
+                    parse_mode="HTML",
+                )
+            except Exception:
+                await update.message.reply_text(
+                    "⚠️ Se actualizaron los créditos pero no se pudo notificar al usuario (bot bloqueado o chat no iniciado)."
+                )
+        else:
+            await update.message.reply_text("❌ No se pudieron modificar los créditos.")
+        return
+
     if not await usuario_en_grupo(user.id, context):
         await enviar_bloqueo_grupo(update, context)
         return
